@@ -1,4 +1,5 @@
 from db import reminders_collection
+import os
 import asyncio
 from fastapi import FastAPI
 from models import ReminderCreate
@@ -6,6 +7,7 @@ from reminder_worker import reminder_loop
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 import httpx
+import redis.asyncio as redis
 
 
 SECONDS_PER_DAY = 24 * 60 * 60
@@ -16,10 +18,19 @@ API_PREFIX = f"/api/v1"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.http_client = httpx.AsyncClient(timeout=10)
+    app.state.redis_client = redis.from_url(
+        os.getenv("REDIS_URL"), decode_responses=True)
     task = asyncio.create_task(reminder_loop(app))
+
     yield
+
     task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        print("Reminder loop cancelled")  # This is expected!
     await app.state.http_client.aclose()
+    await app.state.redis_client.close()
 
 app = FastAPI(lifespan=lifespan)
 

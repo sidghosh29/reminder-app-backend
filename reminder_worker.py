@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from db import reminders_collection
 
@@ -7,7 +8,16 @@ from dateutil.relativedelta import relativedelta
 from emailer import send_email
 
 
+UNLOCK_SCRIPT = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+else
+    return 0
+end
+"""
 SECONDS_PER_DAY = 24 * 60 * 60
+LOCK_KEY = "reminder_worker_lock"
+LOCK_TTL = 120  # seconds
 
 
 def get_next_due_date_ms(recurrence: str, current_due_date_ms: int) -> int:
@@ -61,57 +71,74 @@ async def process_reminder(app, reminder):
 
 
 async def reminder_loop(app):
+
+    worker_id = str(os.getpid())
     while True:
-        print("Checking for reminders to notify...")
-        now_epoch = int(time.time())*1000
-        print(
-            f"Current time: {datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} and Current epoch: {now_epoch}")
+        lock_acquired = await app.state.redis_client.set(
+            LOCK_KEY,
+            worker_id,
+            ex=LOCK_TTL,
+            nx=True
+        )
+        print(f"Lock acquired object value: {lock_acquired}")
 
-        query = {
-            "next_notification_at": {"$lte": now_epoch},
-            "status": "active"
-        }
-
-        # reminders = reminders_collection.find(query)
-        # count = await reminders_collection.count_documents(query)
-        # print(f"Reminders to notify: {count}")
-        # async for reminder in reminders:
-        #     print(f"Reminder triggered: {reminder['title']}")
-
-        #     await process_reminder(reminder)
-
-        #     print(f"Reminder processed: {reminder['title']}")
-
-        while True:
-            reminder = await reminders_collection.find_one_and_update(
-                {
-                    "next_notification_at": {"$lte": now_epoch},
-                    "status": "active"
-                },
-                {
-                    "$set": {
-                        "status": "processing",
-                        "updated_at": int(datetime.now(timezone.utc).timestamp() * 1000)
-                    }
-                }
-            )
-
-            if reminder is None:
-                break  # nothing left to process
-
-            print(f"Reminder claimed: {reminder['title']}")
-
+        if lock_acquired:
             try:
-                await process_reminder(app, reminder)
-                print(f"Reminder processed: {reminder['title']}")
+                print(f"Worker {worker_id} acquired lock")
+                print("Checking for reminders to notify...")
+
+                while True:
+                    now_epoch = int(time.time())*1000
+                    query = {
+                        "next_notification_at": {"$lte": now_epoch},
+                        "status": "active"}
+
+                    reminder = await reminders_collection.find_one_and_update(
+                        query,
+                        {
+                            "$set": {
+                                "status": "processing",
+                                "updated_at": int(datetime.now(timezone.utc).timestamp() * 1000)
+                            }
+                        }
+                    )
+
+                    if reminder is None:
+                        break  # nothing left to process
+
+                    print(f"Reminder claimed: {reminder['title']}")
+
+                    try:
+                        await process_reminder(app, reminder)
+                        print(f"Reminder processed: {reminder['title']}")
+                    except Exception as e:
+                        print(
+                            f"Error processing reminder '{reminder['title']}': {e}")
+                        # Reset reminder back to active so it can be retried
+                        await reminders_collection.update_one(
+                            {"_id": reminder["_id"]},
+                            {"$set": {"status": "failed", "updated_at": int(
+                                datetime.now(timezone.utc).timestamp() * 1000)}}
+                        )
+
             except Exception as e:
-                print(f"Error processing reminder '{reminder['title']}': {e}")
-                # Reset reminder back to active so it can be retried
-                await reminders_collection.update_one(
-                    {"_id": reminder["_id"]},
-                    {"$set": {"status": "failed", "updated_at": int(
-                        datetime.now(timezone.utc).timestamp() * 1000)}}
+                print(f"Error in reminder loop: {e}")
+            finally:
+                print(f"Worker {worker_id} releasing lock")
+                # if await app.state.redis_client.get(LOCK_KEY) == str(worker_id):
+                #     await app.state.redis_client.delete(LOCK_KEY)
+                await app.state.redis_client.eval(
+                    UNLOCK_SCRIPT,
+                    1,
+                    LOCK_KEY,
+                    worker_id
                 )
 
+        else:
+            print(f"Worker {worker_id} failed to acquire lock")
+            await asyncio.sleep(5)
+            continue
+
+        # Sleep happens outside lock to ensure that even if a worker fails, the system continues to function
         print("Reminder check complete. Sleeping for 60 seconds...")
         await asyncio.sleep(60)
